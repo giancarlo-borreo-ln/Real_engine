@@ -33,6 +33,7 @@ OBJS        := $(patsubst src/%.c,build/%.o,$(SRCS))
 COMMON_DEPS := $(INCLUDES) Makefile folders
 
 TARGET      := bin/real_engine
+ANIM_TEST   := bin/test_anim
 SHADER_DIR  := bin/shaders
 SHADERS     := cull.comp pbr_clustered.vert pbr_clustered.frag shadow.vert tonemap.frag tonemap.vert character.vert character_shadow.vert
 SPVS        := $(patsubst %,$(SHADER_DIR)/%.spv,$(SHADERS))
@@ -44,6 +45,12 @@ $(TARGET): $(OBJS) $(COMMON_DEPS)
 
 build/%.o: src/%.c $(COMMON_DEPS)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+build/test_anim.o: tests/test_anim.c $(COMMON_DEPS)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(ANIM_TEST): build/test_anim.o build/re_anim.o build/re_vec.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 shaders: $(SPVS)
 
@@ -57,6 +64,9 @@ folders:
 verify: all
 	./verify.sh
 
+test-anim: $(ANIM_TEST)
+	./$(ANIM_TEST)
+
 doc:
 	doxygen Doxyfile
 
@@ -65,4 +75,4 @@ clean:
 
 rebuild: clean all
 
-.PHONY: all shaders verify doc folders clean rebuild
+.PHONY: all shaders verify doc folders clean rebuild test-anim
