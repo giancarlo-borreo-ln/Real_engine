@@ -18,6 +18,7 @@
 
 #if defined(RE_HAS_VULKAN)
 
+#include "re_character_internal.h"
 #include "re_renderer.h"
 #include "re_vk.h"
 
@@ -96,6 +97,8 @@ typedef struct ReRendererFrame ReRendererFrame;
  */
 struct ReRenderer {
     bool is_null;                   /**< True for the null backend (re_null.c). */
+    ReCharacterMeshTable character_meshes; /**< Character mesh registry. */
+    uintptr_t render_thread;        /**< Thread that created the renderer. */
     ReVkApi api;                    /**< Runtime-resolved entry points. */
     VkInstance instance;            /**< VkInstance. */
     VkPhysicalDevice phys;          /**< Selected physical device. */

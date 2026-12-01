@@ -13,6 +13,7 @@
  * null backend internals that re_renderer.c dispatches to.
  */
 #include "re_core.h"
+#include "re_null_internal.h"
 #include "re_renderer.h"
 #include "re_thread.h"
 
@@ -27,26 +28,6 @@
 
 /** Default window title when the configuration omits one. */
 #define RE_NULL_TITLE "real engine"
-
-/**
- * @brief Private state of the null renderer.
- *
- * re_renderer.h keeps ReRenderer opaque, so each backend owns its own
- * definition; nothing outside this file can inspect these fields.
- * The first field (is_null) is shared with the Vulkan backend's struct
- * so the dispatcher in re_renderer.c can tell the backends apart.
- */
-struct ReRenderer {
-    bool is_null;            /**< Backend tag (always true here). */
-    uint64_t start_ns;       /**< Creation timestamp. */
-    uint64_t frame_count;    /**< Frames paced so far. */
-    uint64_t last_report_ns; /**< Timestamp of the last report line. */
-    uint32_t width;          /**< Requested width (informational). */
-    uint32_t height;         /**< Requested height (informational). */
-    const char *title;       /**< Requested title (not owned). */
-    bool windowed;           /**< Requested windowing (ignored). */
-    bool should_close;       /**< Close request; never set by this backend. */
-};
 
 /**
  * @brief Creates the null renderer.
@@ -65,6 +46,8 @@ ReRenderer *re_null_renderer_create(const ReRenderConfig *cfg) {
         return NULL;
     }
     r->is_null = true;
+    r->render_thread = re_thread_current_id();
+    re_character_mesh_table_init(&r->character_meshes);
     r->width = cfg != NULL ? cfg->width : 0u;
     r->height = cfg != NULL ? cfg->height : 0u;
     r->title = cfg != NULL && cfg->title != NULL ? cfg->title : RE_NULL_TITLE;
@@ -132,9 +115,21 @@ void re_null_poll_input(ReRenderer *r, ReInput *out) {
 }
 
 /**
+ * @brief Returns the null renderer's character mesh registry.
+ * @param r Null renderer.
+ */
+ReCharacterMeshTable *re_null_character_table(ReRenderer *r) {
+    return r == NULL ? NULL : &r->character_meshes;
+}
+
+/**
  * @brief Releases the null renderer.
  * @param r Renderer, may be NULL.
  */
 void re_null_destroy(ReRenderer *r) {
+    if (r == NULL) {
+        return;
+    }
+    re_character_mesh_release_all(r);
     free(r);
 }

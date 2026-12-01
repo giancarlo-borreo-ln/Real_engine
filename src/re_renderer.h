@@ -203,6 +203,160 @@ typedef struct ReInput {
     bool down[RE_KEY_COUNT]; /**< True while the key is held. */
 } ReInput;
 
+/* --------------------------------------------------------------------- */
+/* Character mesh upload (canonical 64-byte vertex)                      */
+/* --------------------------------------------------------------------- */
+
+/** Opaque renderer handle (full definition is backend-private). */
+typedef struct ReRenderer ReRenderer;
+
+/** Invalid character mesh handle. */
+#define RE_CHARACTER_MESH_INVALID 0u
+
+/** Maximum vertices accepted by the upload validator. */
+#define RE_CHARACTER_MAX_VERTICES (1u << 24)
+
+/** Maximum indices accepted by the upload validator. */
+#define RE_CHARACTER_MAX_INDICES (1u << 26)
+
+/** Maximum submeshes per character mesh. */
+#define RE_CHARACTER_MAX_SUBMESHES 64u
+
+/** Maximum engine character materials. */
+#define RE_CHARACTER_MAX_MATERIALS 256u
+
+/** Maximum bones addressable by a character mesh joint. */
+#define RE_CHARACTER_MAX_BONES 256u
+
+/**
+ * @brief Character mesh handle (0 is the only invalid value).
+ *
+ * Handles are monotonic for a renderer's lifetime and are never reused.
+ */
+typedef uint32_t ReCharacterMesh;
+
+/**
+ * @brief Canonical character vertex (64 bytes, align 16).
+ *
+ * Weights are float32 on the exact 2^20 grid; the GPU attribute is
+ * R32_FLOAT. Joint indices are bounded by bone_count at upload time.
+ */
+typedef struct ReCharacterVertex {
+    ReVec3 position;    /**< Offset 0. */
+    ReVec3 normal;      /**< Offset 16. */
+    float uv[2];        /**< Offset 32. */
+    uint16_t joint[4];  /**< Offset 40. */
+    float weight[4];    /**< Offset 48. */
+} ReCharacterVertex;
+
+_Static_assert(sizeof(ReCharacterVertex) == 64u,
+               "ReCharacterVertex must be 64 bytes");
+_Static_assert(offsetof(ReCharacterVertex, position) == 0u,
+               "position must start at byte 0");
+_Static_assert(offsetof(ReCharacterVertex, normal) == 16u,
+               "normal must start at byte 16");
+_Static_assert(offsetof(ReCharacterVertex, uv) == 32u,
+               "uv must start at byte 32");
+_Static_assert(offsetof(ReCharacterVertex, joint) == 40u,
+               "joint must start at byte 40");
+_Static_assert(offsetof(ReCharacterVertex, weight) == 48u,
+               "weight must start at byte 48");
+
+/**
+ * @brief One draw range of a character mesh.
+ */
+typedef struct ReSubmesh {
+    uint32_t first_index; /**< First index of the range. */
+    uint32_t index_count; /**< Number of indices (may be 0). */
+    uint32_t material;    /**< Engine material id (< material_count). */
+} ReSubmesh;
+
+/**
+ * @brief Upload descriptor; the caller owns all three arrays.
+ */
+typedef struct ReCharacterMeshDesc {
+    const ReCharacterVertex *vertices; /**< Vertex array. */
+    uint32_t vertex_count;             /**< V (<= RE_CHARACTER_MAX_VERTICES). */
+    const uint32_t *indices;           /**< Index array. */
+    uint32_t index_count;              /**< I (<= RE_CHARACTER_MAX_INDICES). */
+    const ReSubmesh *submeshes;        /**< Submesh array. */
+    uint32_t submesh_count;            /**< S (<= RE_CHARACTER_MAX_SUBMESHES). */
+} ReCharacterMeshDesc;
+
+/**
+ * @brief Result of the last character mesh operation.
+ */
+typedef enum ReCharacterMeshStatus {
+    RE_CHARACTER_MESH_OK = 0,
+    RE_CHARACTER_MESH_ERR_ARGUMENT,
+    RE_CHARACTER_MESH_ERR_THREAD,
+    RE_CHARACTER_MESH_ERR_EMPTY,
+    RE_CHARACTER_MESH_ERR_TOO_MANY_VERTICES,
+    RE_CHARACTER_MESH_ERR_TOO_MANY_INDICES,
+    RE_CHARACTER_MESH_ERR_TOO_MANY_SUBMESHES,
+    RE_CHARACTER_MESH_ERR_NO_SUBMESH,
+    RE_CHARACTER_MESH_ERR_NULL_ARRAY,
+    RE_CHARACTER_MESH_ERR_MATERIAL_COUNT,
+    RE_CHARACTER_MESH_ERR_BONE_COUNT,
+    RE_CHARACTER_MESH_ERR_NONFINITE,
+    RE_CHARACTER_MESH_ERR_WEIGHTS,
+    RE_CHARACTER_MESH_ERR_JOINT_RANGE,
+    RE_CHARACTER_MESH_ERR_INDEX_RANGE,
+    RE_CHARACTER_MESH_ERR_SUBMESH_RANGE,
+    RE_CHARACTER_MESH_ERR_MATERIAL_RANGE,
+    RE_CHARACTER_MESH_ERR_SUBMESH_OVERLAP,
+    RE_CHARACTER_MESH_ERR_NO_SLOT,
+    RE_CHARACTER_MESH_ERR_NO_HANDLE
+} ReCharacterMeshStatus;
+
+/**
+ * @brief Uploads a character mesh. Render thread only.
+ *
+ * Validation follows CONTRACT_MESH.md C1..C17 in order. Failure returns
+ * 0 and commits nothing; inspect re_character_mesh_last_status.
+ * @param r Renderer.
+ * @param desc Descriptor, read only for the duration of the call.
+ * @return A non-zero handle, or 0 on failure.
+ */
+ReCharacterMesh re_character_mesh_create(struct ReRenderer *r,
+                                         const ReCharacterMeshDesc *desc);
+
+/**
+ * @brief Destroys a character mesh. Render thread only.
+ *
+ * destroy(r, 0), a stale handle and a foreign id are no-ops.
+ * @param r Renderer.
+ * @param mesh Handle returned by re_character_mesh_create.
+ */
+void re_character_mesh_destroy(struct ReRenderer *r, ReCharacterMesh mesh);
+
+/**
+ * @brief Reads the status of the last create/destroy. Render thread only.
+ * @param r Renderer (NULL yields ERR_ARGUMENT).
+ */
+ReCharacterMeshStatus re_character_mesh_last_status(const struct ReRenderer *r);
+
+/**
+ * @brief Number of submeshes stored for a live mesh, else 0.
+ * @param r Renderer.
+ * @param mesh Character mesh handle.
+ */
+uint32_t re_character_mesh_submesh_count(const struct ReRenderer *r,
+                                         ReCharacterMesh mesh);
+
+/**
+ * @brief Copies one stored submesh. Writes *out only on success.
+ * @param r Renderer.
+ * @param mesh Character mesh handle.
+ * @param index Submesh index (must be < submesh_count).
+ * @param out Destination (must be non-NULL).
+ * @return True on success.
+ */
+bool re_character_mesh_submesh_get(const struct ReRenderer *r,
+                                   ReCharacterMesh mesh,
+                                   uint32_t index,
+                                   ReSubmesh *out);
+
 /**
  * @brief Renderer configuration.
  */
@@ -214,11 +368,6 @@ typedef struct ReRenderConfig {
     int32_t window_x; /**< Initial window x, or -1 for the default. */
     int32_t window_y; /**< Initial window y, or -1 for the default. */
 } ReRenderConfig;
-
-/**
- * @brief Opaque renderer handle.
- */
-typedef struct ReRenderer ReRenderer;
 
 /**
  * @brief Creates the best available renderer.

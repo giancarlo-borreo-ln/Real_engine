@@ -76,6 +76,7 @@
 
 #include "re_core.h"
 #include "re_render_graph.h"
+#include "re_thread.h"
 
 /* Null-backend internals (defined in re_null.c): the public entry points
  * in this file dispatch to them when the renderer is the null backend or
@@ -2042,6 +2043,7 @@ static void destroy_window(struct ReRenderer *r) {
 
 /** Frees every object reachable from a partially built or live renderer. */
 static void teardown(struct ReRenderer *r) {
+    re_character_mesh_release_all(r);
     if (r->device != VK_NULL_HANDLE) {
         if (r->api.vkDeviceWaitIdle != NULL) {
             (void)r->api.vkDeviceWaitIdle(r->device);
@@ -2175,6 +2177,8 @@ ReRenderer *re_renderer_create(const ReRenderConfig *cfg) {
     }
     r->width = cfg->width > 0u ? cfg->width : 1280u;
     r->height = cfg->height > 0u ? cfg->height : 720u;
+    r->render_thread = re_thread_current_id();
+    re_character_mesh_table_init(&r->character_meshes);
     r->window_x = cfg->window_x;
     r->window_y = cfg->window_y;
     r->title = cfg->title != NULL ? cfg->title : "Real Engine";
@@ -2324,6 +2328,8 @@ void re_renderer_destroy(ReRenderer *r) {
 }
 
 #else /* !RE_HAS_VULKAN */
+
+#include "re_null_internal.h"
 
 /*
  * Without Vulkan there is no device to query: every call degrades to the

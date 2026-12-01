@@ -298,3 +298,11 @@ void re_thread_sleep_ms(uint32_t ms) {
     }
 #endif
 }
+
+uintptr_t re_thread_current_id(void) {
+#ifdef _WIN32
+    return (uintptr_t)GetCurrentThreadId();
+#else
+    return (uintptr_t)pthread_self();
+#endif
+}

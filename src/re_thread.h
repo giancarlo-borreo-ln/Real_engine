@@ -136,4 +136,13 @@ void re_thread_yield(void);
  */
 void re_thread_sleep_ms(uint32_t ms);
 
+/**
+ * @brief Identifies the calling thread.
+ *
+ * The value is stable for the thread's lifetime and is used to enforce
+ * render-thread confinement. It is not a portable ordering key.
+ * @return Opaque thread identifier.
+ */
+uintptr_t re_thread_current_id(void);
+
 #endif /* RE_THREAD_H */

@@ -30,6 +30,7 @@ add_executable(real_engine
     src/re_render_graph.c
     src/re_renderer.c
     src/re_renderer_frame.c
+    src/re_character.c
     src/re_null.c
     src/re_engine.c
     src/main.c
