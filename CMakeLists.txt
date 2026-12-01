@@ -32,6 +32,7 @@ add_executable(real_engine
     src/re_renderer_frame.c
     src/re_character.c
     src/re_anim.c
+    src/re_import.c
     src/re_null.c
     src/re_engine.c
     src/main.c
