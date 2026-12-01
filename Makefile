@@ -34,7 +34,7 @@ COMMON_DEPS := $(INCLUDES) Makefile folders
 
 TARGET      := bin/real_engine
 SHADER_DIR  := bin/shaders
-SHADERS     := cull.comp pbr_clustered.vert pbr_clustered.frag shadow.vert tonemap.frag tonemap.vert
+SHADERS     := cull.comp pbr_clustered.vert pbr_clustered.frag shadow.vert tonemap.frag tonemap.vert character.vert character_shadow.vert
 SPVS        := $(patsubst %,$(SHADER_DIR)/%.spv,$(SHADERS))
 
 all: $(TARGET)

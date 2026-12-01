@@ -438,6 +438,20 @@ static ReCharacterMeshSlot *find_free_slot(ReCharacterMeshTable *t) {
     return NULL;
 }
 
+ReCharacterMeshSlot *re_character_mesh_find_live(ReRenderer *r,
+                                                ReCharacterMesh mesh) {
+    ReCharacterMeshTable *t;
+
+    if (r == NULL || mesh == RE_CHARACTER_MESH_INVALID) {
+        return NULL;
+    }
+    t = character_table(r);
+    if (t == NULL) {
+        return NULL;
+    }
+    return find_slot(t, mesh);
+}
+
 /**
  * @brief Releases the GPU resources of one slot (Vulkan builds).
  * @param r Renderer.

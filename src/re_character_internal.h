@@ -60,6 +60,17 @@ void re_character_mesh_table_init(ReCharacterMeshTable *t);
 void re_character_mesh_release_all(struct ReRenderer *r);
 
 /**
+ * @brief Returns the live slot for a handle, or NULL when stale/destroyed.
+ *
+ * Internal render-thread helper for the frame layer: it never mutates
+ * state and never creates a new handle.
+ * @param r Renderer.
+ * @param mesh Character mesh handle.
+ */
+ReCharacterMeshSlot *re_character_mesh_find_live(struct ReRenderer *r,
+                                                ReCharacterMesh mesh);
+
+/**
  * @brief Returns the null backend's registry.
  * @param r Null renderer.
  */

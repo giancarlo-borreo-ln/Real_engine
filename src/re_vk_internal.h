@@ -54,6 +54,7 @@ typedef struct ReVkGpuBuffers {
     VkBuffer instance_ssbo;   /**< Binding 5. */
     VkBuffer visible_ssbo;    /**< Binding 6. */
     VkBuffer draw_args_ssbo;  /**< Binding 7. */
+    VkBuffer bone_ssbo;       /**< Binding 9: character bone palettes. */
     VkBuffer staging;         /**< Upload staging region. */
     VkDeviceMemory buf_mem;   /**< The single buffer memory block. */
     void *mapped;             /**< Persistent map of buf_mem. */
@@ -75,14 +76,16 @@ typedef struct ReVkBufferRecord {
  * @brief Pipelines and shader modules owned by the frame layer.
  *
  * Module order: 0 cull, 1 forward vert, 2 forward frag, 3 shadow vert,
- * 4 tonemap frag, 5 unused.
+ * 4 tonemap frag, 5 tonemap vert, 6 character vert, 7 character shadow.
  */
 typedef struct ReVkPipelines {
     VkPipeline shadow_pipe;   /**< Depth-only cascade pipeline. */
     VkPipeline forward_pipe;  /**< Clustered forward pipeline. */
     VkPipeline tonemap_pipe;  /**< Fullscreen tonemap pipeline. */
     VkPipeline cull_pipe;     /**< Frustum cull compute pipeline. */
-    VkShaderModule modules[6];/**< Shader modules in the order above. */
+    VkPipeline character_pipe;        /**< Skinned forward pipeline. */
+    VkPipeline character_shadow_pipe; /**< Skinned depth-only pipeline. */
+    VkShaderModule modules[8];/**< Shader modules in the order above. */
 } ReVkPipelines;
 
 /** Forward declaration of the frame layer's per-frame state. */

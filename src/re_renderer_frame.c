@@ -103,8 +103,8 @@
 /** Staging buffer size in bytes (one upload at a time, reused). */
 #define RE_FRAME_STAGING_BYTES ((VkDeviceSize)4u * 1024u * 1024u)
 
-/** Push-constant range size; covers cull (4 bytes) and shadow (64 bytes). */
-#define RE_PUSH_RANGE_SIZE 64u
+/** Push-constant range size; covers the 80-byte character push block. */
+#define RE_PUSH_RANGE_SIZE 96u
 
 /** Sanity bound for the acquired swapchain image index. */
 #define RE_SW_MAX_IMAGES 8u
@@ -195,6 +195,34 @@ typedef struct ReRenderDrawArgs {
 static_assert(sizeof(ReRenderDrawArgs) == 24, "draw args must stay 24 bytes");
 static_assert(offsetof(ReRenderDrawArgs, draw_count) == 20, "draw_count must live at byte 20");
 
+/**
+ * @brief Push block shared by the two character pipelines (80 bytes).
+ *
+ * The forward shader reads root, bone_base, bone_count and material; the
+ * shadow shader reads root, bone_base, bone_count and cascade (the light
+ * UBO at binding 1 already holds both cascade matrices). root is the
+ * instance root applied once after skinning; the palette already contains
+ * G_b * IB_b only.
+ */
+typedef struct ReRenderCharacterPush {
+    ReMat4 root;        /**< Instance root (applied once). */
+    uint32_t bone_base; /**< First palette entry of this character. */
+    uint32_t bone_count;/**< Palette entries valid for this character. */
+    uint32_t material;  /**< Flat material id for the fragment stage. */
+    uint32_t cascade;   /**< Shadow cascade index (unused in forward). */
+} ReRenderCharacterPush;
+
+static_assert(sizeof(ReRenderCharacterPush) == 80, "character push block must stay 80 bytes");
+static_assert(offsetof(ReRenderCharacterPush, bone_base) == 64u, "bone_base must start at byte 64");
+
+/** Maximum palette matrices one frame can hold. */
+#define RE_CHARACTER_PALETTE_MATRICES \
+    (RE_MAX_CHARACTERS * RE_CHARACTER_MAX_BONES)
+
+/** Byte size of the bone palette SSBO (8 * 256 * 64). */
+#define RE_CHARACTER_PALETTE_BYTES \
+    ((VkDeviceSize)RE_CHARACTER_PALETTE_MATRICES * 64u)
+
 /* ------------------------------------------------------------------ */
 /* struct ReRenderer and the cross-file helpers live in re_vk_internal.h
    (single canonical definition, shared with re_renderer.c). */
@@ -264,6 +292,8 @@ typedef struct ReRendererFrame {
     uint32_t *light_list;                          /**< Indices inside light_block. */
     ReRenderCameraUbo camera;                      /**< Camera block of this frame. */
     ReRenderLightUbo light;                        /**< Light block of this frame. */
+    ReMat4 *bone_palette;                          /**< RE_CHARACTER_PALETTE_MATRICES. */
+    bool character_ok[RE_MAX_CHARACTERS];          /**< Live mesh this frame. */
     VkDeviceSize staging_cursor;                   /**< Next free staging byte. */
     uint64_t frames_rendered;                      /**< Frames recorded so far. */
 } ReRendererFrame;
@@ -745,7 +775,7 @@ static bool frame_mesh_build(ReRenderer *r, ReFrameMesh *mesh, uint32_t vertex_c
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief Creates the set 0 layout with the nine contract bindings.
+ * @brief Creates the set 0 layout with the ten contract bindings.
  *
  * The bindless array is declared with the fixed RE_BINDLESS_COUNT
  * descriptors plus UPDATE_AFTER_BIND and PARTIALLY_BOUND, and only the
@@ -756,13 +786,13 @@ static bool frame_mesh_build(ReRenderer *r, ReFrameMesh *mesh, uint32_t vertex_c
  * storage buffers after it.
  */
 static bool frame_create_set_layout(ReRenderer *r) {
-    VkDescriptorSetLayoutBinding bindings[9];
-    VkDescriptorBindingFlags flags[9];
+    VkDescriptorSetLayoutBinding bindings[10];
+    VkDescriptorBindingFlags flags[10];
     VkDescriptorSetLayoutBindingFlagsCreateInfo flag_info;
     VkDescriptorSetLayoutCreateInfo info;
     VkResult res;
 
-    for (uint32_t i = 0; i < 9u; i++) {
+    for (uint32_t i = 0; i < 10u; i++) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
@@ -780,13 +810,13 @@ static bool frame_create_set_layout(ReRenderer *r) {
 
     memset(&flag_info, 0, sizeof flag_info);
     flag_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    flag_info.bindingCount = 9;
+    flag_info.bindingCount = 10;
     flag_info.pBindingFlags = flags;
     memset(&info, 0, sizeof info);
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     info.pNext = &flag_info;
     info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    info.bindingCount = 9;
+    info.bindingCount = 10;
     info.pBindings = bindings;
     res = r->api.vkCreateDescriptorSetLayout(r->device, &info, NULL, &r->frame->set_layout);
     if (res != VK_SUCCESS) {
@@ -805,7 +835,7 @@ static bool frame_create_pool(ReRenderer *r) {
     sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     sizes[0].descriptorCount = 2;
     sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    sizes[1].descriptorCount = 8;
+    sizes[1].descriptorCount = 10;
     sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     sizes[2].descriptorCount = RE_BINDLESS_COUNT + 1u;
     memset(&info, 0, sizeof info);
@@ -840,7 +870,7 @@ static bool frame_allocate_set(ReRenderer *r) {
     return true;
 }
 
-/** @brief Creates the shared pipeline layout with one 64-byte push range. */
+/** @brief Creates the shared pipeline layout with one 96-byte push range. */
 static bool frame_create_pipeline_layout(ReRenderer *r) {
     VkPushConstantRange range;
     VkPipelineLayoutCreateInfo info;
@@ -1094,6 +1124,8 @@ static bool frame_create_buffers(ReRenderer *r) {
         re_rr_create_buffer(r, sizeof(ReRenderDrawArgs),
                             ssbo | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                             &r->buf.draw_args_ssbo) != VK_SUCCESS ||
+        re_rr_create_buffer(r, RE_CHARACTER_PALETTE_BYTES, ssbo,
+                            &r->buf.bone_ssbo) != VK_SUCCESS ||
         re_rr_create_buffer(r, RE_FRAME_STAGING_BYTES,
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1151,9 +1183,10 @@ static void frame_write_descriptors(ReRenderer *r) {
     VkDescriptorBufferInfo visible;
     VkDescriptorBufferInfo draw_args;
     VkDescriptorBufferInfo light_list;
+    VkDescriptorBufferInfo bones;
     VkDescriptorImageInfo shadow;
     VkDescriptorImageInfo bindless[2];
-    VkWriteDescriptorSet writes[9];
+    VkWriteDescriptorSet writes[10];
 
     camera.buffer = r->buf.camera_ubo;
     camera.offset = 0;
@@ -1170,6 +1203,8 @@ static void frame_write_descriptors(ReRenderer *r) {
     draw_args.buffer = r->buf.draw_args_ssbo;
     light_list = camera;
     light_list.buffer = r->buf.light_list_ssbo;
+    bones = camera;
+    bones.buffer = r->buf.bone_ssbo;
     memset(&shadow, 0, sizeof shadow);
     shadow.sampler = r->gpu.shadow_sampler;
     shadow.imageView = r->gpu.shadow_view;
@@ -1183,7 +1218,7 @@ static void frame_write_descriptors(ReRenderer *r) {
     bindless[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     memset(writes, 0, sizeof writes);
-    for (uint32_t i = 0; i < 9u; i++) {
+    for (uint32_t i = 0; i < 10u; i++) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = r->dset;
         writes[i].dstBinding = i;
@@ -1199,12 +1234,13 @@ static void frame_write_descriptors(ReRenderer *r) {
     writes[RE_BIND_VISIBLE_SSBO].pBufferInfo = &visible;
     writes[RE_BIND_DRAW_ARGS_SSBO].pBufferInfo = &draw_args;
     writes[RE_BIND_LIGHT_LIST_SSBO].pBufferInfo = &light_list;
+    writes[RE_BIND_BONE_PALETTE].pBufferInfo = &bones;
     writes[RE_BIND_SHADOW_SAMPLERS].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[RE_BIND_SHADOW_SAMPLERS].pImageInfo = &shadow;
     writes[RE_BIND_BINDLESS_TEXTURES].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     writes[RE_BIND_BINDLESS_TEXTURES].descriptorCount = 2;
     writes[RE_BIND_BINDLESS_TEXTURES].pImageInfo = bindless;
-    r->api.vkUpdateDescriptorSets(r->device, 9, writes, 0, NULL);
+    r->api.vkUpdateDescriptorSets(r->device, 10, writes, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1327,6 +1363,35 @@ static void frame_vertex_layout(VkVertexInputBindingDescription *binding,
     attributes[1].offset = (uint32_t)offsetof(ReFrameVertex, normal);
 }
 
+/** @brief Fills the canonical 64-byte character vertex input layout. */
+static void frame_character_vertex_layout(
+    VkVertexInputBindingDescription *binding,
+    VkVertexInputAttributeDescription attributes[5]) {
+    binding->binding = 0;
+    binding->stride = (uint32_t)sizeof(ReCharacterVertex);
+    binding->inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    attributes[0].location = 0;
+    attributes[0].binding = 0;
+    attributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+    attributes[0].offset = (uint32_t)offsetof(ReCharacterVertex, position);
+    attributes[1].location = 1;
+    attributes[1].binding = 0;
+    attributes[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+    attributes[1].offset = (uint32_t)offsetof(ReCharacterVertex, normal);
+    attributes[2].location = 2;
+    attributes[2].binding = 0;
+    attributes[2].format = VK_FORMAT_R32G32_SFLOAT;
+    attributes[2].offset = (uint32_t)offsetof(ReCharacterVertex, uv);
+    attributes[3].location = 3;
+    attributes[3].binding = 0;
+    attributes[3].format = VK_FORMAT_R16G16B16A16_UINT;
+    attributes[3].offset = (uint32_t)offsetof(ReCharacterVertex, joint);
+    attributes[4].location = 4;
+    attributes[4].binding = 0;
+    attributes[4].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    attributes[4].offset = (uint32_t)offsetof(ReCharacterVertex, weight);
+}
+
 /** @brief Creates the compute pipeline used for frustum culling. */
 static bool frame_create_cull_pipeline(ReRenderer *r) {
     VkComputePipelineCreateInfo info;
@@ -1390,26 +1455,88 @@ static void frame_desc_forward(ReRenderer *r, const VkVertexInputBindingDescript
     desc->out = &r->pipes.forward_pipe;
 }
 
+/** @brief Fills a graphics pipeline descriptor for the skinned forward pass. */
+static void frame_desc_character(ReRenderer *r,
+                                 const VkVertexInputBindingDescription *binding,
+                                 const VkVertexInputAttributeDescription *attributes,
+                                 ReFramePipeDesc *desc) {
+    memset(desc, 0, sizeof *desc);
+    desc->stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    desc->stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    desc->stages[0].module = r->pipes.modules[6];
+    desc->stages[0].pName = "main";
+    desc->stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    desc->stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    desc->stages[1].module = r->pipes.modules[2];
+    desc->stages[1].pName = "main";
+    desc->stage_count = 2;
+    desc->bindings = binding;
+    desc->attributes = attributes;
+    desc->binding_count = 1;
+    desc->attribute_count = 5;
+    desc->depth_format = VK_FORMAT_D32_SFLOAT;
+    desc->depth_write = VK_TRUE;
+    desc->depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    desc->color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    desc->cull_mode = VK_CULL_MODE_NONE;
+    desc->out = &r->pipes.character_pipe;
+}
+
+/** @brief Fills a graphics pipeline descriptor for the skinned shadow pass. */
+static void frame_desc_character_shadow(ReRenderer *r,
+                                        const VkVertexInputBindingDescription *binding,
+                                        const VkVertexInputAttributeDescription *attributes,
+                                        ReFramePipeDesc *desc) {
+    memset(desc, 0, sizeof *desc);
+    desc->stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    desc->stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    desc->stages[0].module = r->pipes.modules[7];
+    desc->stages[0].pName = "main";
+    desc->stage_count = 1;
+    desc->bindings = binding;
+    desc->attributes = attributes;
+    desc->binding_count = 1;
+    desc->attribute_count = 5;
+    desc->depth_format = VK_FORMAT_D32_SFLOAT;
+    desc->depth_write = VK_TRUE;
+    desc->depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    desc->cull_mode = VK_CULL_MODE_NONE;
+    desc->out = &r->pipes.character_shadow_pipe;
+}
+
 /**
- * @brief Creates the shadow, forward and tonemap pipelines.
+ * @brief Creates the shadow, forward, tonemap and character pipelines.
  *
  * Tonemap vertex stage: modules[5] is the dedicated fullscreen shader
  * (tonemap.vert, gl_VertexIndex triangle, no vertex attributes), so the
- * tonemap draw needs no bound vertex buffer.
+ * tonemap draw needs no bound vertex buffer. Character pipelines reuse the
+ * canonical 64-byte ReCharacterVertex layout and the existing PBR fragment
+ * stage for the forward variant.
  */
 static bool frame_create_graphics_pipelines(ReRenderer *r) {
     VkVertexInputBindingDescription binding;
     VkVertexInputAttributeDescription attributes[2];
+    VkVertexInputBindingDescription char_binding;
+    VkVertexInputAttributeDescription char_attributes[5];
     ReFramePipeDesc desc;
     VkFormat tonemap_format = r->sw_format != VK_FORMAT_UNDEFINED ? r->sw_format
                                                                  : VK_FORMAT_R16G16B16A16_SFLOAT;
 
     frame_vertex_layout(&binding, attributes);
+    frame_character_vertex_layout(&char_binding, char_attributes);
     frame_desc_shadow(r, &binding, attributes, &desc);
     if (!frame_create_graphics_pipeline(r, &desc)) {
         return false;
     }
     frame_desc_forward(r, &binding, attributes, &desc);
+    if (!frame_create_graphics_pipeline(r, &desc)) {
+        return false;
+    }
+    frame_desc_character(r, &char_binding, char_attributes, &desc);
+    if (!frame_create_graphics_pipeline(r, &desc)) {
+        return false;
+    }
+    frame_desc_character_shadow(r, &char_binding, char_attributes, &desc);
     if (!frame_create_graphics_pipeline(r, &desc)) {
         return false;
     }
@@ -1786,6 +1913,46 @@ static void frame_build_clusters(ReRendererFrame *f, const ReSceneSnapshot *scen
 /* Per-frame uploads.                                                 */
 /* ------------------------------------------------------------------ */
 
+/** @return The number of characters a snapshot actually submits. */
+static uint32_t frame_character_count(const ReSceneSnapshot *scene) {
+    if (scene->characters == NULL) {
+        return 0u;
+    }
+    return re_min_u32(scene->character_count, RE_MAX_CHARACTERS);
+}
+
+/**
+ * @brief Copies each live character's palette into this frame's host image.
+ *
+ * A character whose handle is stale/destroyed, whose bone count is out of
+ * range or whose palette pointer is NULL is marked undrawable and skipped,
+ * so the draw loop never dereferences a dead slot or an oversized palette.
+ */
+static void frame_prepare_characters(ReRenderer *r, const ReSceneSnapshot *scene) {
+    ReRendererFrame *f = r->frame;
+    uint32_t count = frame_character_count(scene);
+
+    for (uint32_t i = 0; i < RE_MAX_CHARACTERS; i++) {
+        f->character_ok[i] = false;
+    }
+    memset(f->bone_palette, 0,
+           (size_t)RE_CHARACTER_PALETTE_MATRICES * sizeof(ReMat4));
+    for (uint32_t i = 0; i < count; i++) {
+        const ReCharacterInstance *ci = &scene->characters[i];
+
+        if (ci->bone_matrices == NULL || ci->bone_count == 0u ||
+            ci->bone_count > RE_CHARACTER_MAX_BONES) {
+            continue;
+        }
+        if (re_character_mesh_find_live(r, ci->mesh) == NULL) {
+            continue;
+        }
+        memcpy(&f->bone_palette[(size_t)i * RE_CHARACTER_MAX_BONES],
+               ci->bone_matrices, (size_t)ci->bone_count * sizeof(ReMat4));
+        f->character_ok[i] = true;
+    }
+}
+
 /** @brief Uploads the two UBOs, the instance array and the light block. */
 static bool frame_upload_scene(ReRenderer *r, const ReSceneSnapshot *scene,
                                uint32_t instance_count) {
@@ -1802,6 +1969,17 @@ static bool frame_upload_scene(ReRenderer *r, const ReSceneSnapshot *scene,
     if (instance_bytes > 0u &&
         !frame_upload_buffer(r, r->buf.instance_ssbo, scene->instances, instance_bytes)) {
         return false;
+    }
+    {
+        uint32_t chars = frame_character_count(scene);
+
+        if (chars > 0u &&
+            !frame_upload_buffer(
+                r, r->buf.bone_ssbo, f->bone_palette,
+                (VkDeviceSize)chars * (VkDeviceSize)RE_CHARACTER_MAX_BONES *
+                    (VkDeviceSize)sizeof(ReMat4))) {
+            return false;
+        }
     }
     return true;
 }
@@ -1837,6 +2015,7 @@ static bool frame_prepare(ReRenderer *r, const ReSceneSnapshot *scene, uint32_t 
     frame_fill_camera(scene, instance_count, light_count, &f->camera);
     frame_fill_light(scene, &f->light);
     frame_build_clusters(f, scene, light_count);
+    frame_prepare_characters(r, scene);
     if (!frame_upload_scene(r, scene, instance_count)) {
         return false;
     }
@@ -1849,17 +2028,18 @@ static bool frame_prepare(ReRenderer *r, const ReSceneSnapshot *scene, uint32_t 
 
 /** @brief Orders the uploads before the dispatch and the two draw passes. */
 static void frame_record_upload_barrier(ReRenderer *r, VkCommandBuffer cb) {
-    const VkBuffer buffers[10] = {
+    const VkBuffer buffers[11] = {
         r->buf.camera_ubo,        r->buf.light_ubo,
         r->buf.cluster_ssbo,      r->buf.light_list_ssbo,
         r->buf.instance_ssbo,     r->buf.draw_args_ssbo,
+        r->buf.bone_ssbo,
         r->frame->cube.vertex_buffer,   r->frame->cube.index_buffer,
         r->frame->sphere.vertex_buffer, r->frame->sphere.index_buffer};
-    VkBufferMemoryBarrier2 barriers[10];
+    VkBufferMemoryBarrier2 barriers[11];
     VkDependencyInfo dep;
 
     memset(barriers, 0, sizeof barriers);
-    for (uint32_t i = 0; i < 10u; i++) {
+    for (uint32_t i = 0; i < 11u; i++) {
         barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         barriers[i].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
         barriers[i].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
@@ -1879,7 +2059,7 @@ static void frame_record_upload_barrier(ReRenderer *r, VkCommandBuffer cb) {
     }
     memset(&dep, 0, sizeof dep);
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep.bufferMemoryBarrierCount = 10;
+    dep.bufferMemoryBarrierCount = 11;
     dep.pBufferMemoryBarriers = barriers;
     r->api.vkCmdPipelineBarrier2(cb, &dep);
 }
@@ -1927,9 +2107,57 @@ static void frame_draw_mesh(ReRenderer *r, VkCommandBuffer cb, const ReFrameMesh
     r->api.vkCmdDrawIndexed(cb, mesh->index_count, instance_count, 0, 0, 0);
 }
 
+/**
+ * @brief Draws one live skinned character, one submesh range at a time.
+ *
+ * The caller has already bound the character pipeline and descriptor set.
+ * A stale handle, an invalid palette, or a character rejected by
+ * frame_prepare_characters draws nothing. bone_base mirrors the host
+ * palette slot (index * RE_CHARACTER_MAX_BONES); cascade is ignored by the
+ * forward shader and selects light_vp[cascade] in the shadow shader.
+ */
+static void frame_draw_character(ReRenderer *r, VkCommandBuffer cb,
+                                 const ReSceneSnapshot *scene, uint32_t index,
+                                 uint32_t cascade) {
+    ReRendererFrame *f = r->frame;
+    const ReCharacterInstance *ci;
+    ReCharacterMeshSlot *slot;
+    ReRenderCharacterPush push;
+    VkDeviceSize offset = 0;
+
+    if (index >= frame_character_count(scene) || !f->character_ok[index]) {
+        return;
+    }
+    ci = &scene->characters[index];
+    slot = re_character_mesh_find_live(r, ci->mesh);
+    if (slot == NULL) {
+        return;
+    }
+    memset(&push, 0, sizeof push);
+    push.root = ci->root;
+    push.bone_base = index * RE_CHARACTER_MAX_BONES;
+    push.bone_count = ci->bone_count;
+    push.cascade = cascade;
+
+    r->api.vkCmdBindVertexBuffers(cb, 0, 1, &slot->vertex_buffer, &offset);
+    r->api.vkCmdBindIndexBuffer(cb, slot->index_buffer, 0, VK_INDEX_TYPE_UINT32);
+    for (uint32_t s = 0; s < slot->submesh_count; s++) {
+        const ReSubmesh *sub = &slot->submeshes[s];
+
+        if (sub->index_count == 0u) {
+            continue;
+        }
+        push.material = sub->material;
+        r->api.vkCmdPushConstants(cb, r->pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                                  (uint32_t)sizeof push, &push);
+        r->api.vkCmdDrawIndexed(cb, sub->index_count, 1u, sub->first_index, 0, 0);
+    }
+}
+
 /** @brief Records the depth-only render of one cascade layer. */
-static void frame_record_shadow_layer(ReRenderer *r, VkCommandBuffer cb, uint32_t instance_count,
-                                      uint32_t layer) {
+static void frame_record_shadow_layer(ReRenderer *r, VkCommandBuffer cb,
+                                      const ReSceneSnapshot *scene,
+                                      uint32_t instance_count, uint32_t layer) {
     VkRenderingAttachmentInfo depth;
     VkRenderingInfo info;
     VkRect2D area;
@@ -1961,6 +2189,13 @@ static void frame_record_shadow_layer(ReRenderer *r, VkCommandBuffer cb, uint32_
                               (uint32_t)sizeof light_vp, &light_vp);
     frame_draw_mesh(r, cb, &r->frame->cube, instance_count);
     frame_draw_mesh(r, cb, &r->frame->sphere, instance_count);
+    r->api.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             r->pipes.character_shadow_pipe);
+    r->api.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipe_layout, 0, 1,
+                                   &r->dset, 0, NULL);
+    for (uint32_t i = 0; i < frame_character_count(scene); i++) {
+        frame_draw_character(r, cb, scene, i, layer);
+    }
     r->api.vkCmdEndRendering(cb);
 }
 
@@ -2009,6 +2244,12 @@ static void frame_record_forward(ReRenderer *r, VkCommandBuffer cb, const ReScen
      * degenerates every instance index above draw_count. */
     frame_draw_mesh(r, cb, &r->frame->cube, RE_MAX_INSTANCES);
     frame_draw_mesh(r, cb, &r->frame->sphere, RE_MAX_INSTANCES);
+    r->api.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipes.character_pipe);
+    r->api.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipe_layout, 0, 1,
+                                   &r->dset, 0, NULL);
+    for (uint32_t i = 0; i < frame_character_count(scene); i++) {
+        frame_draw_character(r, cb, scene, i, 0u);
+    }
     r->api.vkCmdEndRendering(cb);
 }
 
@@ -2109,7 +2350,9 @@ bool re_frame_create(ReRenderer *r) {
     f->clusters = calloc(RE_CLUSTER_COUNT, sizeof *f->clusters);
     f->cluster_cursor = calloc(RE_CLUSTER_COUNT, sizeof *f->cluster_cursor);
     f->light_block = calloc(1u, RE_LIGHT_BLOCK_BYTES);
-    if (f->clusters == NULL || f->cluster_cursor == NULL || f->light_block == NULL) {
+    f->bone_palette = calloc(RE_CHARACTER_PALETTE_MATRICES, sizeof *f->bone_palette);
+    if (f->clusters == NULL || f->cluster_cursor == NULL || f->light_block == NULL ||
+        f->bone_palette == NULL) {
         re_log_error("renderer: out of host memory for the frame state");
         re_frame_destroy(r);
         return false;
@@ -2130,7 +2373,9 @@ bool re_frame_create(ReRenderer *r) {
         !frame_create_module(r, "pbr_clustered.frag.spv", &r->pipes.modules[2]) ||
         !frame_create_module(r, "shadow.vert.spv", &r->pipes.modules[3]) ||
         !frame_create_module(r, "tonemap.frag.spv", &r->pipes.modules[4]) ||
-        !frame_create_module(r, "tonemap.vert.spv", &r->pipes.modules[5])) {
+        !frame_create_module(r, "tonemap.vert.spv", &r->pipes.modules[5]) ||
+        !frame_create_module(r, "character.vert.spv", &r->pipes.modules[6]) ||
+        !frame_create_module(r, "character_shadow.vert.spv", &r->pipes.modules[7])) {
         re_frame_destroy(r);
         return false;
     }
@@ -2203,7 +2448,7 @@ bool re_frame_render(ReRenderer *r, const ReSceneSnapshot *scene) {
     frame_record_cull(r, cb, instances);
     frame_record_cull_barrier(r, cb);
     for (uint32_t layer = 0; layer < RE_SHADOW_CASCADES; layer++) {
-        frame_record_shadow_layer(r, cb, instances, layer);
+        frame_record_shadow_layer(r, cb, scene, instances, layer);
     }
     frame_shadow_to_read(cb, &r->api, r->gpu.shadow);
     frame_record_forward(r, cb, scene);
@@ -2229,18 +2474,20 @@ void re_frame_destroy(ReRenderer *r) {
         return;
     }
     if (r->device != VK_NULL_HANDLE) {
-        VkPipeline *pipelines[4];
+        VkPipeline *pipelines[6];
         pipelines[0] = &r->pipes.shadow_pipe;
         pipelines[1] = &r->pipes.forward_pipe;
         pipelines[2] = &r->pipes.tonemap_pipe;
         pipelines[3] = &r->pipes.cull_pipe;
-        for (uint32_t i = 0; i < 4u; i++) {
+        pipelines[4] = &r->pipes.character_pipe;
+        pipelines[5] = &r->pipes.character_shadow_pipe;
+        for (uint32_t i = 0; i < 6u; i++) {
             if (*pipelines[i] != VK_NULL_HANDLE) {
                 r->api.vkDestroyPipeline(r->device, *pipelines[i], NULL);
                 *pipelines[i] = VK_NULL_HANDLE;
             }
         }
-        for (uint32_t i = 0; i < 6u; i++) {
+        for (uint32_t i = 0; i < 8u; i++) {
             if (r->pipes.modules[i] != VK_NULL_HANDLE) {
                 r->api.vkDestroyShaderModule(r->device, r->pipes.modules[i], NULL);
                 r->pipes.modules[i] = VK_NULL_HANDLE;
@@ -2263,7 +2510,7 @@ void re_frame_destroy(ReRenderer *r) {
                 &r->buf.camera_ubo,   &r->buf.light_ubo,
                 &r->buf.cluster_ssbo, &r->buf.light_list_ssbo,
                 &r->buf.instance_ssbo, &r->buf.visible_ssbo,
-                &r->buf.draw_args_ssbo, &r->buf.staging};
+                &r->buf.draw_args_ssbo, &r->buf.bone_ssbo, &r->buf.staging};
             for (size_t i = 0u; i < RE_ARRAY_LEN(buffers); i++) {
                 if (*buffers[i] != VK_NULL_HANDLE) {
                     r->api.vkDestroyBuffer(r->device, *buffers[i], NULL);
@@ -2318,6 +2565,7 @@ void re_frame_destroy(ReRenderer *r) {
         free(f->clusters);
         free(f->cluster_cursor);
         free(f->light_block);
+        free(f->bone_palette);
         free(f);
     }
     r->frame = NULL;

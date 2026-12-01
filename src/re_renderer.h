@@ -21,6 +21,7 @@
  *   binding 6: visible list SSBO (uint32 instance indices)
  *   binding 7: draw args SSBO (indirect args + atomic drawCount)
  *   binding 8: light list SSBO (ReRenderPointLightGpu records)
+ *   binding 9: bone palette SSBO (mat4 palettes for skinned characters)
  */
 #ifndef RE_RENDERER_H
 #define RE_RENDERER_H
@@ -52,9 +53,14 @@
 #define RE_BIND_DRAW_ARGS_SSBO 7u
 /** Light list SSBO binding. */
 #define RE_BIND_LIGHT_LIST_SSBO 8u
+/** Bone palette SSBO binding. */
+#define RE_BIND_BONE_PALETTE 9u
 
 /** Maximum instances the renderer accepts per frame. */
 #define RE_MAX_INSTANCES 16384u
+
+/** Maximum skinned characters per frame. */
+#define RE_MAX_CHARACTERS 8u
 
 /** Bindless texture descriptor count. */
 #define RE_BINDLESS_COUNT 1024u
@@ -156,6 +162,11 @@ typedef struct RePointLight {
 } RePointLight;
 
 /**
+ * @brief One skinned character draw. Defined after the mesh types below.
+ */
+typedef struct ReCharacterInstance ReCharacterInstance;
+
+/**
  * @brief Everything the renderer needs for one frame.
  */
 typedef struct ReSceneSnapshot {
@@ -166,6 +177,8 @@ typedef struct ReSceneSnapshot {
     const RePointLight *point_lights; /**< Point lights. */
     uint32_t point_light_count;       /**< Point lights (<= RE_MAX_POINT_LIGHTS). */
     ReVec3 clear_color;               /**< Sky color. */
+    const ReCharacterInstance *characters; /**< Skinned characters. */
+    uint32_t character_count;         /**< Characters (<= RE_MAX_CHARACTERS). */
 } ReSceneSnapshot;
 
 /**
@@ -270,6 +283,22 @@ typedef struct ReSubmesh {
     uint32_t index_count; /**< Number of indices (may be 0). */
     uint32_t material;    /**< Engine material id (< material_count). */
 } ReSubmesh;
+
+/**
+ * @brief One skinned character submitted for a frame.
+ *
+ * The renderer copies @c bone_matrices into its per-frame palette SSBO
+ * (binding 9) before drawing. Each entry is the already composed palette
+ * matrix @c G_b * IB_b for bone @c b; root motion must be excluded and is
+ * applied once through @c root. The palette pointer is borrowed for the
+ * duration of re_renderer_render only.
+ */
+typedef struct ReCharacterInstance {
+    ReCharacterMesh mesh;          /**< Live character mesh handle. */
+    ReMat4 root;                   /**< Instance root (root motion). */
+    const ReMat4 *bone_matrices;   /**< bone_count palette matrices, or NULL. */
+    uint32_t bone_count;           /**< 1..RE_CHARACTER_MAX_BONES. */
+} ReCharacterInstance;
 
 /**
  * @brief Upload descriptor; the caller owns all three arrays.
